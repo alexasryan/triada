@@ -1,5 +1,5 @@
 import I from './icons.js'
-import {review,login,logout,currentUser,requestApi,setupUrl} from './transport.js?v=2'
+import {review,login,logout,currentUser,requestApi,setupUrl} from './transport.js?v=3'
 const $=s=>document.querySelector(s),esc=x=>String(x??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
 const stages=['Новые','Первый контакт','Консультация','Предоплата','Сопровождение','Закрыто'],codes=['new','contact','proposal','negotiation','won','lost'],roots=['Не уточнено','Есть','Нет'],countries={'Россия':'🇷🇺','США':'🇺🇸','Франция':'🇫🇷','Германия':'🇩🇪','Армения':'🇦🇲','Грузия':'🇬🇪','Канада':'🇨🇦','Италия':'🇮🇹','Испания':'🇪🇸','Великобритания':'🇬🇧','Казахстан':'🇰🇿','Беларусь':'🇧🇾','Украина':'🇺🇦'}
 const date=d=>d?new Date(d+'T12:00:00').toLocaleDateString('ru',{day:'numeric',month:'short',year:'numeric'}):''
@@ -51,15 +51,47 @@ async function sync(){
 }
 const heatNames={hot:'Горячий',warm:'Тёплый',cold:'Холодный'}
 let feed={rows:[]},bucket='new',heat='',feedError='',generation=0,waiting=false
-function clearFeed(){generation++;feed={rows:[]};feedError='';bucket='new';heat='';waiting=false}
-async function refreshFeed(){
+function clearFeed(){clearTimeout(pollId);scanning=false;scans=[];scanError="";generation++;feed={rows:[]};feedError='';bucket='new';heat='';waiting=false}
+let scans=[],scanError='',scanning=false,pollId
+const running=s=>s&&['queued','running'].includes(s.status)
+const fmtTime=t=>new Date(t).toLocaleString('ru',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',timeZone:'Europe/Moscow'})
+function scanUI(){
+ const s=scans[0],r=s?.report||{}
+ const names={queued:'В очереди',running:'Загрузка и анализ',ok:'Проверка завершена',partial:'Проверена часть источников',timeout:'Истекло время ожидания',error:'Ошибка поиска'}
+ const label=scanning?'Запускаю…':running(s)?'Идёт поиск…':'Запустить ИИ-поиск'
+ return `<div class="scan"><div class="actions"><button class="primary" data-do="scan" ${scanning||running(s)?'disabled':''}>${I.Search}${label}</button><button data-do="find">${I.Globe}Ссылки на площадки</button></div>
+ <div role="status">${scanError?'<p class="err">'+esc(scanError)+'</p>':''}${s?`<b>${esc(names[s.status]||s.status)}</b> · ${fmtTime(s.started)} МСК`:''}
+ ${scanning||running(s)?'<progress aria-label="Идёт поиск"></progress>':''}
+ ${s&&r.sources?`<p>За 7 дней · ${+r.fresh||0} просмотрено · ${+r.checked||0} оценено моделью · ${+s.added} добавлено</p>${r.model==='error'?'<p class="err">Модель недоступна. Результат не сохранён.</p>':''}`:''}</div>
+ <details><summary>Источники и журнал поиска</summary><p>Проверка открытых лент каждый час. Сначала отбор по ключевым словам, затем сравнение с примерами через GTE-small. Уровень интереса определяют правила. Повторный запуск в течение минуты показывает ту же проверку.</p>
+ ${(r.sources||[]).map(x=>`<div class="scanline"><span>${esc(x.name)}</span><span>${esc(x.error||x.fresh+' из '+x.count+' за неделю')}</span></div>`).join('')}
+ ${scans.map(x=>`<div class="scanline"><b>${fmtTime(x.started)} · ${x.started_by==='manual'?'Вручную':x.started_by==='hourly'?'По расписанию':'Проверка'}</b><span>${esc(names[x.status]||x.status)} · +${+x.added}</span></div>`).join('')}</details></div>`
+}
+async function loadScans(start=false){
+ if(!live||scanning)return
+ const gen=generation
+ clearTimeout(pollId)
+ scanning=true
+ if(start){scanError='';bucket='new';heat='';drawFeed()}
+ try{
+ const list=await review('scans',start)
+ if(gen!==generation)return
+ const finished=running(scans[0])||start
+ scans=list;scanError=''
+ if(running(scans[0]))pollId=setTimeout(()=>loadScans(),3000)
+ else if(finished&&!waiting)await refreshFeed(true)
+ }catch(e){if(gen===generation)scanError=e.message}
+ finally{if(gen===generation){scanning=false;drawFeed()}}
+}
+
+async function refreshFeed(skipLog=false){
  if(!live||waiting)return
  const g=generation
  waiting=true
  try{
   const fresh=await review()
   if(g!==generation)return
-  feed=fresh;feedError=''
+  feed=fresh;feedError='';if(!skipLog&&!scanning)await loadScans()
  }catch(e){if(g===generation){feedError=e.message;feed={rows:[]}}}
  finally{if(g===generation){waiting=false;drawFeed()}}
 }
@@ -71,12 +103,12 @@ function drawFeed(){
  if(page!==3)return
  const rows=feed.rows.filter(x=>x.state===bucket&&(!heat||x.item.heat===heat)).sort((a,b)=>['hot','warm','cold'].indexOf(a.item.heat)-['hot','warm','cold'].indexOf(b.item.heat))
  const stamp=feed.checked?new Date(feed.checked).toLocaleString('ru',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Moscow'})+' МСК':'Нет данных'
- $('main').innerHTML=`<div class="hero"><div><h1>Найденные клиенты</h1><p>Поиск каждый час · Оценка по тексту обращения</p></div><button class="primary" data-do="find">${I.Globe} Искать вручную</button></div>
- <section class="panel inbox">${!live?`<div class="empty"><h2>Войдите в Контур</h2><p>Новые публикации видит администратор. После одобрения карточка появится в общей базе.</p><button class="primary" data-do="account">Войти в Контур</button></div>`:`
- <div class="feedtools">${Object.entries({new:'На проверке',approved:'В CRM',hidden:'Архив'}).map(([k,v])=>`<button data-bucket="${k}" class="${bucket===k?'primary':''}">${v} · ${feed.rows.filter(x=>x.state===k).length}</button>`).join('')}<select id="degree" aria-label="Интерес"><option value="">Любой интерес</option>${Object.entries(heatNames).map(([k,v])=>`<option value="${k}" ${k===heat?'selected':''}>${v}</option>`).join('')}</select><button data-do="reloadFeed" aria-label="Обновить список">${I.RefreshCw}</button></div>
- <div class="feedstamp">${esc(feedError||(waiting?'Загрузка…':'Последняя проверка · '+stamp))}${bucket!=='new'?' · Показаны находки за 30 дней':''}</div>
+ $('main').innerHTML=`<div class="hero"><div><h1>Найденные клиенты</h1><p>Поиск каждый час · Оценка по тексту обращения</p></div></div>
+ <section class="panel inbox">${!live?`<div class="empty"><h2>Войдите в Контур</h2><p>Для запуска ИИ-поиска войдите как администратор. После одобрения карточка появится в общей базе.</p><button class="primary" data-do="account">Войти в Контур</button></div>`:`
+ ${scanUI()}<div class="feedtools">${Object.entries({new:'На проверке',approved:'В CRM',hidden:'Архив'}).map(([k,v])=>`<button data-bucket="${k}" class="${bucket===k?'primary':''}">${v} · ${feed.rows.filter(x=>x.state===k).length}</button>`).join('')}<select id="degree" aria-label="Интерес"><option value="">Любой интерес</option>${Object.entries(heatNames).map(([k,v])=>`<option value="${k}" ${k===heat?'selected':''}>${v}</option>`).join('')}</select><button data-do="reloadFeed" aria-label="Обновить список">${I.RefreshCw}</button></div>
+ <div class="feedstamp">${esc(feedError||(waiting?'Загрузка…':'Обновление базы · '+stamp))}${bucket!=='new'?' · Показаны находки за 30 дней':''}</div>
  ${rows.map(({id,url,item:j})=>`<article class="result"><div><span class="rank ${esc(j.heat)}">${esc(heatNames[j.heat])}</span> <small>${esc([new URL(safe(url)||location.origin).hostname,date(j.date),j.country,j.budget].filter(Boolean).join(' · '))}</small></div>
- <h2>${esc(j.title)}</h2><p>${esc(j.summary)}</p><p class="why">Оценка ИИ · ${esc(j.reason)}</p>
+ <h2>${esc(j.title)}</h2><p>${esc(j.summary)}</p><p class="why">Причина отбора · ${esc(j.reason)}</p>
  ${j.reply?`<details><summary>Черновик ответа</summary><p>${esc(j.reply)}</p></details>`:''}
  <div class="actions"><a href="${esc(safe(url))}" target="_blank" rel="noopener noreferrer">${I.Link2} Открыть публикацию</a>
  ${bucket==='new'?`<button data-review="hide" data-key="${esc(id)}">В архив</button><button class="primary" data-review="confirm" data-key="${esc(id)}">В Контур CRM</button>`:bucket==='hidden'?`<button data-review="restore" data-key="${esc(id)}">Вернуть на проверку</button>`:''}</div></article>`).join('')||`<div class="empty">${feedError||waiting?'':bucket==='new'?'Новых запросов по этому фильтру пока нет.':'Здесь пока нет публикаций.'}</div>`}`}</section>`
@@ -111,7 +143,7 @@ function render(){
  drawFeed();if(page===3)return
  $('main').innerHTML=`<div class="hero"><div><h1>${['База обращений','Воронка','Публикации'][page]}</h1><p>Гражданство Армении по происхождению ${live?"":"<small class=demotag>Демо</small>"}</p></div><button class="primary" data-do="add">${I.Plus}Добавить</button></div>
  <div class="pipeline">${stages.slice(0,5).map((s,i)=>`<button class="stage s${i} ${filters.stage===s?'active':''}" data-stage="${i}"><i>${I[['Inbox','MessagesSquare','UserRoundCheck','Wallet','BriefcaseBusiness'][i]]}</i><div><span>${s}</span><strong>${data.filter(r=>r.status===i).length}</strong></div></button>`).join('')}</div>
- <section class="panel"><div class="toolbar"><label class="search">${I.Search}<input type="search" placeholder="Поиск по обращениям" aria-label="Поиск" value="${esc(filters.q)}"></label><button data-do="filters" class="filters ${expanded||Object.keys(filters).some(k=>!['q','fav'].includes(k)&&filters[k])?'active':''}">${I.SlidersHorizontal}Фильтры</button><button data-do="star" class="star ${filters.fav?'active':''}">${I.Star}Приоритетные</button><button class="find" data-do="find">${I.Globe}Найти запросы</button></div>
+ <section class="panel"><div class="toolbar"><label class="search">${I.Search}<input type="search" placeholder="Поиск по обращениям" aria-label="Поиск" value="${esc(filters.q)}"></label><button data-do="filters" class="filters ${expanded||Object.keys(filters).some(k=>!['q','fav'].includes(k)&&filters[k])?'active':''}">${I.SlidersHorizontal}Фильтры</button><button data-do="star" class="star ${filters.fav?'active':''}">${I.Star}Приоритетные</button><button class="find" data-do="scan">${I.Search}ИИ-поиск</button></div>
  ${expanded?`<div class="filtergrid">${[['country','Страна',[...new Set(data.map(r=>r.country).filter(Boolean))].sort()],['root','Армянские корни',roots],['stage','Статус',stages],['currency','Валюта',['₽','$']]].map(([k,t,a])=>`<label>${t}<select data-filter="${k}">${options(a,filters[k],'Все')}</select></label>`).join('')}${['min','max'].map((k,i)=>`<label>Бюджет ${i?'до':'от'}<input type="number" min="0" data-filter="${k}" value="${esc(filters[k])}"></label>`).join('')}<button data-do="reset">Сбросить</button></div>`:''}
  <div id="results"></div><div class="foot"></div></section>`
  $('.search input').oninput=e=>{filters.q=e.target.value;results()}
@@ -137,7 +169,7 @@ function account(){
  try{const x=new FormData(e.target);await login(x.get('email'),x.get('pass'));await sync();dlg.close()}catch(err){notice(err.message)}finally{b.disabled=false}}
 }
 function find(){
- modal('Найти запросы',`<p>Откройте поиск на площадке. Скопируйте ссылку на подходящую публикацию и добавьте её в карточку.</p><label>Поисковый запрос<input id="query" value="гражданство Армении по происхождению нужна помощь"></label><div class="links"></div><button type="button" data-do="add" class="primary">Добавить обращение</button>`)
+ modal('Ссылки на площадки',`<p>Откройте поиск на площадке. Скопируйте ссылку на подходящую публикацию и добавьте её в карточку.</p><label>Поисковый запрос<input id="query" value="гражданство Армении по происхождению нужна помощь"></label><div class="links"></div><button type="button" data-do="add" class="primary">Добавить обращение</button>`)
  const update=()=>{const q=$('#query').value.trim(),g='https://www.google.com/search?q='
  $('.links').innerHTML=Object.entries({'Google':g+encodeURIComponent(q),'Telegram':g+encodeURIComponent('site:t.me '+q),'ВКонтакте':g+encodeURIComponent('site:vk.com '+q),'Reddit':'https://www.reddit.com/search/?sort=new&q='+encodeURIComponent(q),'Facebook':'https://www.facebook.com/search/posts/?q='+encodeURIComponent(q),'Форум Винского':g+encodeURIComponent('site:forum.awd.ru '+q)}).map(([k,u])=>`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${I.Globe}${k}</a>`).join('')}
  $('#query').oninput=update;update()
@@ -199,6 +231,11 @@ document.addEventListener('click',async e=>{
  if(action==='star')filters.fav=!filters.fav
  if(action==='add')return edit()
  if(action==='close')return dlg.close()
+ if(action==='scan'){
+ page=3;history.replaceState(null,'',location.pathname+'#found');render()
+ if(!live){account();return}
+ return await loadScans(true)
+ }
  if(action==='find')return find()
  if(action==='account')return account()
  if(action==='refresh'){await sync();return notice('База обновлена')}
