@@ -1,5 +1,5 @@
 import I from './icons.js'
-import {login,logout,currentUser,requestApi,setupUrl} from './transport.js'
+import {review,login,logout,currentUser,requestApi,setupUrl} from './transport.js?v=2'
 const $=s=>document.querySelector(s),esc=x=>String(x??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
 const stages=['Новые','Первый контакт','Консультация','Предоплата','Сопровождение','Закрыто'],codes=['new','contact','proposal','negotiation','won','lost'],roots=['Не уточнено','Есть','Нет'],countries={'Россия':'🇷🇺','США':'🇺🇸','Франция':'🇫🇷','Германия':'🇩🇪','Армения':'🇦🇲','Грузия':'🇬🇪','Канада':'🇨🇦','Италия':'🇮🇹','Испания':'🇪🇸','Великобритания':'🇬🇧','Казахстан':'🇰🇿','Беларусь':'🇧🇾','Украина':'🇺🇦'}
 const date=d=>d?new Date(d+'T12:00:00').toLocaleDateString('ru',{day:'numeric',month:'short',year:'numeric'}):''
@@ -15,7 +15,7 @@ const seed=()=>[
 ['Виктор Арутюнян','Грузия','Facebook',null,1,'Уточнить сроки',0],
 ['Лилия Манукян','Италия','Telegram',50000,0,'Уточнить запрос',0]
 ].map(([name,country,source,sum,status,next,fav],i)=>({id:String(i),name,country,source,sum:sum??'',currency:sum&&sum<1000?'$':'₽',status,next,fav:!!fav,due:today(Math.floor(i/2)),root:i%3?'Есть':'Не уточнено',notes:'',link:'',contact:'',history:[]}))
-let data=seed(),live=false,page=0,filters={},expanded=false,busy=false,others=[],loading=false
+let data=seed(),live=false,page=location.hash==='#found'?3:0,filters={},expanded=false,busy=false,others=[],loading=false
 const marker='[Триада] ',safe=u=>{try{let x=new URL(u);return /^https?:$/.test(x.protocol)&&!x.username&&!x.password?x.href:''}catch{return ''}}
 function decode(l){
  let lines=String(l.notes||'').split('\n'),idx=lines.findIndex(x=>x.startsWith(marker))
@@ -36,7 +36,7 @@ function encode(r){
 }
 async function api(path,body){
  let res=await requestApi('/api/leads'+path,body?{method:path?'PATCH':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'})
- if(res.status===401){live=false;data=seed();others=[];reset();render();dlg.close();throw Error('Сессия истекла. Войдите в Контур заново.')}
+ if(res.status===401){clearFeed();live=false;data=seed();others=[];reset();render();dlg.close();throw Error('Сессия истекла. Войдите в Контур заново.')}
  if(!res.ok)throw Error((await res.json().catch(()=>({}))).error||'Ошибка CRM '+res.status)
  return res.json()
 }
@@ -46,17 +46,69 @@ async function sync(){
  try{
  const list=await api('')
  if(!Array.isArray(list))throw Error('Не удалось прочитать список CRM.')
- data=list.map(decode).filter(Boolean);others=list.filter(x=>!decode(x));live=true;reset();render()
+ data=list.map(decode).filter(Boolean);others=list.filter(x=>!decode(x));live=true;reset();render();await refreshFeed()
  }finally{loading=false}
 }
-const tabs=['Обращения','Воронка','Публикации']
-$('#desk').innerHTML=`<header><div class="wrap top"><div class="brand"><svg viewBox="0 0 42 32" width="40" height="32" fill="currentColor"><path d="M0 29 14 3h7L7 29Z"/><path d="M11 29 25 3h7L18 29Z" opacity=".77"/><path d="M22 29 31 12l10 17h-8l-2-4-2 4Z" opacity=".52"/></svg><span>Триада</span></div><nav>${tabs.map((t,i)=>`<button data-tab="${i}">${I[['Table2','Columns3','Link2'][i]]}${t}</button>`).join('')}</nav><button class="account" data-do="account"></button></div></header><main class="wrap"></main><dialog></dialog><div id="toast" role="status"></div>`
+const heatNames={hot:'Горячий',warm:'Тёплый',cold:'Холодный'}
+let feed={rows:[]},bucket='new',heat='',feedError='',generation=0,waiting=false
+function clearFeed(){generation++;feed={rows:[]};feedError='';bucket='new';heat='';waiting=false}
+async function refreshFeed(){
+ if(!live||waiting)return
+ const g=generation
+ waiting=true
+ try{
+  const fresh=await review()
+  if(g!==generation)return
+  feed=fresh;feedError=''
+ }catch(e){if(g===generation){feedError=e.message;feed={rows:[]}}}
+ finally{if(g===generation){waiting=false;drawFeed()}}
+}
+function drawFeed(){
+ const count=feed.rows.filter(x=>x.state==='new').length
+ const tab=document.querySelector('[data-tab="3"]')
+ tab.querySelector('sup')?.remove()
+ if(live&&count)tab.insertAdjacentHTML('beforeend','<sup>'+count+'</sup>')
+ if(page!==3)return
+ const rows=feed.rows.filter(x=>x.state===bucket&&(!heat||x.item.heat===heat)).sort((a,b)=>['hot','warm','cold'].indexOf(a.item.heat)-['hot','warm','cold'].indexOf(b.item.heat))
+ const stamp=feed.checked?new Date(feed.checked).toLocaleString('ru',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Moscow'})+' МСК':'Нет данных'
+ $('main').innerHTML=`<div class="hero"><div><h1>Найденные клиенты</h1><p>Поиск каждый час · Оценка по тексту обращения</p></div><button class="primary" data-do="find">${I.Globe} Искать вручную</button></div>
+ <section class="panel inbox">${!live?`<div class="empty"><h2>Войдите в Контур</h2><p>Новые публикации видит администратор. После одобрения карточка появится в общей базе.</p><button class="primary" data-do="account">Войти в Контур</button></div>`:`
+ <div class="feedtools">${Object.entries({new:'На проверке',approved:'В CRM',hidden:'Архив'}).map(([k,v])=>`<button data-bucket="${k}" class="${bucket===k?'primary':''}">${v} · ${feed.rows.filter(x=>x.state===k).length}</button>`).join('')}<select id="degree" aria-label="Интерес"><option value="">Любой интерес</option>${Object.entries(heatNames).map(([k,v])=>`<option value="${k}" ${k===heat?'selected':''}>${v}</option>`).join('')}</select><button data-do="reloadFeed" aria-label="Обновить список">${I.RefreshCw}</button></div>
+ <div class="feedstamp">${esc(feedError||(waiting?'Загрузка…':'Последняя проверка · '+stamp))}${bucket!=='new'?' · Показаны находки за 30 дней':''}</div>
+ ${rows.map(({id,url,item:j})=>`<article class="result"><div><span class="rank ${esc(j.heat)}">${esc(heatNames[j.heat])}</span> <small>${esc([new URL(safe(url)||location.origin).hostname,date(j.date),j.country,j.budget].filter(Boolean).join(' · '))}</small></div>
+ <h2>${esc(j.title)}</h2><p>${esc(j.summary)}</p><p class="why">Оценка ИИ · ${esc(j.reason)}</p>
+ ${j.reply?`<details><summary>Черновик ответа</summary><p>${esc(j.reply)}</p></details>`:''}
+ <div class="actions"><a href="${esc(safe(url))}" target="_blank" rel="noopener noreferrer">${I.Link2} Открыть публикацию</a>
+ ${bucket==='new'?`<button data-review="hide" data-key="${esc(id)}">В архив</button><button class="primary" data-review="confirm" data-key="${esc(id)}">В Контур CRM</button>`:bucket==='hidden'?`<button data-review="restore" data-key="${esc(id)}">Вернуть на проверку</button>`:''}</div></article>`).join('')||`<div class="empty">${feedError||waiting?'':bucket==='new'?'Новых запросов по этому фильтру пока нет.':'Здесь пока нет публикаций.'}</div>`}`}</section>`
+ if($('#degree'))$('#degree').onchange=e=>{heat=e.target.value;drawFeed()}
+}
+async function manage(op,key){
+ const row=feed.rows.find(x=>x.id===key)
+ if(!row||!live)return
+ if(op==='confirm'){
+ modal('Перенести в Контур CRM?',`<p>${esc(row.item.title)}</p><p>Обращение станет доступно команде. Автору публикации ничего не отправится.</p><button type="button" class="primary" data-review="approve" data-key="${esc(key)}">Одобрить и перенести</button>`)
+ return
+ }
+ busy=true
+ try{
+  await review(op,key)
+  dlg.close()
+  row.state=op==='hide'?'hidden':op==='restore'?'new':'approved'
+  drawFeed()
+ }finally{busy=false}
+ if(op==='approve'){await sync();notice('Обращение в Контур CRM')}else await refreshFeed()
+}
+setInterval(()=>{if(live&&!busy&&!loading&&!dlg.open&&!document.hidden)refreshFeed()},300000)
+
+const tabs=['Обращения','Воронка','Публикации','Найденные']
+$('#desk').innerHTML=`<header><div class="wrap top"><div class="brand"><svg viewBox="0 0 42 32" width="40" height="32" fill="currentColor"><path d="M0 29 14 3h7L7 29Z"/><path d="M11 29 25 3h7L18 29Z" opacity=".77"/><path d="M22 29 31 12l10 17h-8l-2-4-2 4Z" opacity=".52"/></svg><span>Триада</span></div><nav>${tabs.map((t,i)=>`<button data-tab="${i}">${I[['Table2','Columns3','Link2','Search'][i]]}${t}</button>`).join('')}</nav><button class="account" data-do="account"></button></div></header><main class="wrap"></main><dialog></dialog><div id="toast" role="status"></div>`
 const dlg=$('dialog')
 function reset(){filters={};expanded=false}
 function options(arr,val,first){return (first?'<option value="">'+first+'</option>':'')+arr.map(x=>`<option ${x===val?'selected':''}>${esc(x)}</option>`).join('')}
 function render(){
  document.querySelectorAll('nav button').forEach((b,i)=>b.classList.toggle('active',i===page))
  $('.account').innerHTML=I.UserRound+'<span>'+(live?'Контур CRM':currentUser()?'Подключить CRM':'Войти в Контур')+'</span>'
+ drawFeed();if(page===3)return
  $('main').innerHTML=`<div class="hero"><div><h1>${['База обращений','Воронка','Публикации'][page]}</h1><p>Гражданство Армении по происхождению ${live?"":"<small class=demotag>Демо</small>"}</p></div><button class="primary" data-do="add">${I.Plus}Добавить</button></div>
  <div class="pipeline">${stages.slice(0,5).map((s,i)=>`<button class="stage s${i} ${filters.stage===s?'active':''}" data-stage="${i}"><i>${I[['Inbox','MessagesSquare','UserRoundCheck','Wallet','BriefcaseBusiness'][i]]}</i><div><span>${s}</span><strong>${data.filter(r=>r.status===i).length}</strong></div></button>`).join('')}</div>
  <section class="panel"><div class="toolbar"><label class="search">${I.Search}<input type="search" placeholder="Поиск по обращениям" aria-label="Поиск" value="${esc(filters.q)}"></label><button data-do="filters" class="filters ${expanded||Object.keys(filters).some(k=>!['q','fav'].includes(k)&&filters[k])?'active':''}">${I.SlidersHorizontal}Фильтры</button><button data-do="star" class="star ${filters.fav?'active':''}">${I.Star}Приоритетные</button><button class="find" data-do="find">${I.Globe}Найти запросы</button></div>
@@ -137,7 +189,10 @@ document.addEventListener('click',async e=>{
  try{
  if(fav){let r=data.find(x=>x.id===fav);return await persist({...r,fav:!r.fav})}
  if(id)return edit(data.find(x=>x.id===id))
- if(tab!=null){page=+tab;reset()}
+ if(b.dataset.review)return await manage(b.dataset.review,b.dataset.key)
+ if(b.dataset.bucket){bucket=b.dataset.bucket;drawFeed();return}
+ if(action==='reloadFeed')return await refreshFeed()
+ if(tab!=null){page=+tab;reset();history.replaceState(null,'',location.pathname+(page===3?'#found':''));if(page===3)refreshFeed()}
  if(stage!=null){filters.stage=filters.stage===stages[stage]?'':stages[stage]}
  if(action==='filters')expanded=!expanded
  if(action==='reset')reset()
@@ -147,7 +202,7 @@ document.addEventListener('click',async e=>{
  if(action==='find')return find()
  if(action==='account')return account()
  if(action==='refresh'){await sync();return notice('База обновлена')}
- if(action==='logout'){live=false;data=seed();others=[];reset();dlg.close();const done=logout();render();await done;return}
+ if(action==='logout'){clearFeed();live=false;data=seed();others=[];reset();dlg.close();const done=logout();render();await done;return}
  if(action==='import'){
  modal('Лиды из Контура',others.length?`<p>Выберите существующую карточку. Сохранение добавит в неё поля «Триады». Сумма и стадия сделки общие для двух сайтов.</p><label>Лид<select name="lead">${others.map((l,i)=>`<option value="${i}">${esc(l.name)} · ${esc(l.title)}</option>`).join('')}</select></label>`:'<p>Нет других лидов.</p>',others.length?'Открыть':'')
  $('dialog form').onsubmit=e=>{e.preventDefault();let l=others[$('[name=lead]').value];edit({id:l.id,name:l.name,contact:l.phone||l.email,source:l.source,notes:l.notes||'',status:codes.indexOf(l.stage),sum:l.value||'',version:l.updatedAt})};return

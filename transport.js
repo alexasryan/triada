@@ -111,3 +111,13 @@ export async function requestApi(path, options = {}) {
   return response;
 }
 
+
+export async function review(command='list',candidate=null){
+ if(!session)throw Error('Для просмотра войдите в Контур.')
+ if(Number(session.expires_at)<=Date.now()/1000+30&&!await refreshSession())throw Error('Войдите в Контур заново.')
+ const post=()=>fetch(backend()+'/rest/v1/rpc/triada_review',{method:'POST',credentials:'omit',headers:{apikey:platformConfig.publishableKey,Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},body:JSON.stringify({command,candidate})})
+ let res=await post()
+ if(res.status===401&&await refreshSession())res=await post()
+ if(!res.ok)throw Error(res.status===403?'Раздел доступен администратору CRM.':res.status===401?'Войдите в Контур заново.':'Не удалось обновить список. Повторите попытку.')
+ return res.json()
+}
